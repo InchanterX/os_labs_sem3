@@ -1,0 +1,255 @@
+% ======================================================================
+%  latexmk -xelatex lab3.tex
+% ======================================================================
+\documentclass[a4paper,12pt]{article}
+\usepackage{mai-report}
+
+\usepackage{graphicx}
+
+% ======================================================================
+\renewcommand{\reportNumber}{4}
+\renewcommand{\reportDiscipline}{Операционные системы и архитектура компьютера}
+\renewcommand{\reportTheme}{Работа с файловыми системами и обмен данными между процессами посредством File mapping}
+\renewcommand{\reportStudent}{Черноглазкин Е.А.}
+\renewcommand{\reportGroup}{206}
+\renewcommand{\reportTeacher}{Ефимов Д.А.}
+\renewcommand{\reportTeacherRole}{Ассистент Центра ТОП-ИТ}
+\renewcommand{\reportCity}{Москва}
+\renewcommand{\reportYear}{2026}
+
+\begin{document}
+
+\maketitlepage
+
+% ======================================================================
+\section{Цель работы}
+
+Приобретение практических навыков в освоении принципов работы с файловыми системами и обеспечении обмена данными между процессами посредством технологии «File mapping».
+
+% ======================================================================
+\section{Краткое описание архитектуры решения}
+
+Реализована программа, выполняющая поиск образца в строке наивным алгоритмом с разделением работы между дочерними процессами. Программа читает строку произвольной длины и образец, после чего выводит позиции всех вхождений, их количество и время поиска. Количество дочерних процессов задаётся ключом запуска \texttt{-t}.
+
+Все возможные начальные позиции образца делятся родительским процессом на непрерывные диапазоны. Текст и образец читаются до \texttt{fork} и наследуются детьми. Для результатов создаётся временный файл, отображённый в память с флагом \texttt{MAP\_SHARED}. Каждый ребёнок записывает позиции и их количество в свой участок отображения. Родитель ожидает завершения детей через \texttt{waitpid}, после чего выводит результаты по порядку диапазонов. Дополнительная сортировка не требуется.
+
+% ======================================================================
+\section{Листинг ключевых фрагментов кода}
+
+\subsection{Задача процесса}
+
+Структура задачи содержит указатели на текст и образец, длину образца и границы диапазона. Поля \texttt{positions} и \texttt{result\_count} указывают на участок результатов и счётчик в общем отображении. Сама структура находится в обычной памяти и наследуется при создании ребёнка.
+
+\begin{codeblock}
+...
+typedef struct {
+    const char *text;
+    const char *pattern;
+    size_t pattern_length;
+    size_t from;
+    size_t to;
+    size_t *positions;
+    size_t *result_count;
+} task_t;
+...
+\end{codeblock}
+\lstcaption{Структура задачи процесса}
+
+\subsection{worker}
+
+Ребёнок проверяет каждую позицию своего диапазона и записывает совпадения в отведённый ему массив. После поиска сохраняется количество найденных позиций. Сравнение на границе диапазона может заходить в соседний диапазон, но текст только читается, поэтому вхождения на стыке не теряются.
+
+\begin{codeblock}
+...
+static int is_equal(const char *text, const char *pattern, size_t pattern_length) {
+    for (size_t i = 0; i < pattern_length; ++i) {
+        if (text[i] != pattern[i]) return 0;
+    }
+    return 1;
+}
+
+static void worker(const task_t *task) {
+    size_t found = 0;
+    for (size_t i = task->from; i < task->to; ++i) {
+        if (is_equal(task->text + i, task->pattern, task->pattern_length)) task->positions[found++] = i;
+    }
+    *task->result_count = found;
+}
+...
+\end{codeblock}
+\lstcaption{Наивный поиск в диапазоне}
+
+\subsection{Ограничение числа процессов}
+
+Количество процессов читается из ключа \texttt{-t} и проверяется на корректность: допускаются значения от 1 до 1024. Если позиций меньше, чем запрошено процессов, их число уменьшается. В нагрузочных тестах используются только 1, 2 и 4 дочерних процесса.
+
+\begin{codeblock}
+...
+size_t positions_count = text_length - pattern_length + 1;
+if ((size_t)processes_count > positions_count) processes_count = (long long)positions_count;
+...
+\end{codeblock}
+\lstcaption{Ограничение числа процессов}
+
+\subsection{Подготовка отображаемого файла}
+
+Временный файл создаётся через \texttt{tmpfile}, его размер задаётся через \texttt{ftruncate}. В начале отображения размещаются счётчики по числу детей, далее --- массив позиций. Его вместимость равна числу проверяемых позиций: больше совпадений быть не может. Флаг \texttt{MAP\_SHARED} позволяет родителю видеть записи детей. Перед подготовкой файла размер проверяется на переполнение.
+
+\begin{codeblock}
+...
+size_t mapping_size = (count + positions_count) * sizeof(size_t);
+off_t file_size = (off_t)mapping_size;
+...
+FILE *shared_file = tmpfile();
+if (!shared_file) {
+    perror("tmpfile");
+    return STATUS_IO_ERROR;
+}
+
+int fd = fileno(shared_file);
+if (fd == -1 || ftruncate(fd, file_size) == -1) {
+    perror("Preparing shared file");
+    return close_shared_file(shared_file, MAP_FAILED, mapping_size, STATUS_IO_ERROR);
+}
+
+size_t *shared = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+if (shared == MAP_FAILED) {
+    perror("mmap");
+    return close_shared_file(shared_file, MAP_FAILED, mapping_size, STATUS_IO_ERROR);
+}
+
+size_t *result_counts = shared;
+size_t *result_positions = shared + count;
+memset(result_counts, 0, count * sizeof(*result_counts));
+...
+\end{codeblock}
+\lstcaption{Создание общего отображения}
+
+\subsection{Распределение работы}
+
+Позиции делятся на \texttt{processes\_count} частей, остаток раздаётся по одной позиции первым процессам. Каждой задаче назначается собственный участок результатов и отдельный счётчик. Поэтому дети не записывают в одни и те же ячейки и блокировки не нужны.
+
+\begin{codeblock}
+...
+size_t chunk = positions_count / (size_t)processes_count;
+size_t remainder = positions_count % (size_t)processes_count;
+size_t position = 0;
+
+for (long long i = 0; i < processes_count; ++i) {
+    size_t size = chunk + ((size_t)i < remainder ? 1 : 0);
+
+    tasks[i].text = text;
+    tasks[i].pattern = pattern;
+    tasks[i].pattern_length = pattern_length;
+    tasks[i].from = position;
+    tasks[i].to = position + size;
+    tasks[i].positions = result_positions + position;
+    tasks[i].result_count = &result_counts[i];
+    position += size;
+}
+...
+\end{codeblock}
+\lstcaption{Распределение работы между процессами}
+
+\subsection{Запуск процессов}
+
+Функция \texttt{run\_processes} создаёт ребёнка на каждую задачу через \texttt{fork}. Ребёнок выполняет \texttt{worker} и завершается через \texttt{\_exit}, родитель сохраняет его PID. Число созданных детей запоминается, чтобы при ошибке запуска дождаться уже работающих.
+
+\begin{codeblock}
+...
+for (long long i = 0; i < count; ++i) {
+    pid_t pid = fork();
+    if (pid == -1) {
+        perror("fork");
+        status = STATUS_PROCESS_ERROR;
+        break;
+    }
+    if (pid == 0) {
+        worker(&tasks[i]);
+        _exit(STATUS_OK);
+    }
+    processes[created++] = pid;
+}
+...
+\end{codeblock}
+\lstcaption{Создание дочерних процессов}
+
+\subsection{Ожидание процессов}
+
+Родитель ожидает каждого ребёнка через \texttt{waitpid} и проверяет способ завершения. Ожидание повторяется при прерывании сигналом. После успешного завершения всех детей можно читать результаты из отображения. Время измеряется через \texttt{clock\_gettime(CLOCK\_MONOTONIC)} и включает создание детей, поиск и ожидание, но не подготовку файла, чтение ввода и вывод.
+
+\begin{codeblock}
+...
+for (long long i = 0; i < created; ++i) {
+    int child_status;
+    pid_t result;
+    do {
+        result = waitpid(processes[i], &child_status, 0);
+    } while (result == -1 && errno == EINTR);
+
+    if (result == -1) {
+        perror("waitpid");
+        status = STATUS_PROCESS_ERROR;
+    } else if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != STATUS_OK) {
+        if (WIFSIGNALED(child_status)) fprintf(stderr, "Process %ld terminated by signal %d.\n", (long)processes[i], WTERMSIG(child_status));
+        else fprintf(stderr, "Process %ld failed.\n", (long)processes[i]);
+        status = STATUS_PROCESS_ERROR;
+    }
+}
+...
+\end{codeblock}
+\lstcaption{Ожидание завершения процессов}
+
+\subsection{Завершение обмена}
+
+После вывода результатов родитель освобождает массив задач, снимает отображение через \texttt{munmap} и закрывает временный файл через \texttt{fclose}. Эти же действия выполняются при ошибках подготовки. Временный файл удаляется автоматически; отдельные участки отображения через \texttt{free} не освобождаются.
+
+\begin{codeblock}
+...
+if (status == STATUS_OK) print_result(tasks, processes_count, elapsed);
+
+free(tasks);
+...
+munmap(shared, mapping_size);
+fclose(file);
+...
+\end{codeblock}
+\lstcaption{Завершение работы с результатами}
+
+% ======================================================================
+\section{Анализ эффективности}
+
+Для оценки подготовлен скрипт \texttt{bench/bench.sh}. По умолчанию используются 1, 2 и 4 дочерних процесса, для каждого набора выполняются три повтора. Запуски идут последовательно. Перед замерами проверяются небольшие примеры, включая перекрывающиеся вхождения и отсутствие совпадений.
+
+Рассматриваются четыре вида входных данных: худший случай для наивного алгоритма (текст \texttt{aaa...a} и образец \texttt{a...ab}), случайный текст, текст с худшей первой половиной и совпадение в каждой позиции. Длины текстов составляют соответственно $10^6$, $2\cdot10^6$, $10^6$ и $2\cdot10^5$ символов. Отдельно исследуются длины от $10^3$ до $10^6$ с образцом из 16 символов. Эти размеры ограничивают нагрузку на VPS.
+
+Скрипт \texttt{bench/analyze.sh} выбирает минимальное время из повторов. Ускорение определяется как $S_p=T_1/T_p$, эффективность --- как $E_p=S_p/p$, где $p$ --- число дочерних процессов. Базовый запуск также создаёт одного ребёнка. Замеряется внутреннее время программы, без чтения строк, подготовки отображения и вывода позиций.
+
+Результаты замеров, характеристики VPS и графики будут добавлены после прогона. Графики предыдущей потоковой версии для этой реализации не используются.
+
+% ======================================================================
+\section{Результаты работы}
+
+\subsection{Консольный вывод или логи}
+
+При запуске с \texttt{-t 4} программа создаёт четыре дочерних процесса. Во время достаточно длительного поиска их можно увидеть через \texttt{ps}, указав PID родителя:
+
+\begin{codeblock}
+./search -t 4 < bench/data/worst.txt > /dev/null &
+parent_pid=$!
+ps -o pid,ppid,stat,cmd --ppid "$parent_pid"
+wait "$parent_pid"
+\end{codeblock}
+
+На коротком вводе дети могут завершиться до запуска \texttt{ps}. Фактический вывод команды будет добавлен после проверки на VPS.
+
+\subsection{Скриншоты результатов}
+
+Скриншот работы процессной версии будет добавлен после запуска. Для проверки порядка позиций подходит текст \texttt{aaaaa} с образцом \texttt{aaa}: ожидаются позиции 0, 1 и 2.
+
+% ======================================================================
+\section{Выводы}
+
+В результате проделанной работы была написана программа, выполняющая поиск образца в строке наивным алгоритмом с разделением работы между дочерними процессами. Были получены практические навыки создания и ожидания процессов, подготовки временного файла и организации обмена через отображение памяти. Раздельные участки результатов позволяют выполнять поиск без блокировок, а ожидание детей обеспечивает чтение готовых данных. Для исследования влияния количества процессов и размера ввода подготовлены скрипты; выводы об ускорении будут дополнены по результатам замеров на VPS.
+
+\end{document}
