@@ -1,0 +1,256 @@
+\documentclass[a4paper,12pt]{article}
+\usepackage{mai-report}
+\usepackage{graphicx}
+
+\renewcommand{\reportNumber}{5}
+\renewcommand{\reportDiscipline}{Операционные системы и архитектура компьютера}
+\renewcommand{\reportTheme}{Динамические библиотеки}
+\renewcommand{\reportStudent}{Черноглазкин Е.А.}
+\renewcommand{\reportGroup}{206}
+\renewcommand{\reportTeacher}{Ефимов Д.А.}
+\renewcommand{\reportTeacherRole}{Ассистент Центра ТОП-ИТ}
+\renewcommand{\reportCity}{Москва}
+\renewcommand{\reportYear}{2026}
+
+\begin{document}
+\maketitlepage
+
+\section{Цель работы}
+Приобретение практических навыков создания динамических библиотек и программ, которые используют функции динамических библиотек.
+
+\section{Краткое описание архитектуры решения}
+Для варианта 23 реализованы функции вычисления наибольшего общего делителя двух натуральных чисел и приближённого значения числа $e$. Первая библиотека использует алгоритм Евклида и формулу $(1 + 1/x)^x$, вторая --- перебор общих делителей и сумму $\sum_{n=0}^{x} 1/n!$. Обе библиотеки предоставляют одинаковые контракты.
+
+Программа №1 связывается с первой библиотекой на этапе линковки. При запуске библиотека подключается системным загрузчиком. Программа №2 самостоятельно загружает библиотеки через интерфейс ОС и получает адреса функций по их именам. Общая обработка ввода вынесена в \texttt{program.c}.
+
+\section{Листинг ключевых фрагментов кода}
+\subsection{Контракты и состояние библиотеки}
+В \texttt{contracts.h} задаются объявления функций. Структура \texttt{library\_t} хранит указатели на них, дескриптор открытой библиотеки и номер реализации. Функция \texttt{run\_program} получает эту структуру и указатель на функцию переключения; нулевой указатель отключает переключение.
+
+\begin{codeblock}
+int GCF(int A, int B);
+float E(int x);
+
+typedef struct {
+    int (*gcf)(int, int);
+    float (*e)(int);
+    void *handle;
+    int implementation;
+} library_t;
+
+status_t run_program(library_t *library, status_t (*switch_library)(library_t *));
+\end{codeblock}
+\lstcaption{Общий интерфейс программы}
+
+\subsection{Первая реализация}
+НОД вычисляется последовательным взятием остатка от деления. Для приближения числа $e$ используется функция \texttt{pow}. При недопустимых аргументах функции возвращают соответственно 0 и \texttt{NAN}.
+
+\begin{codeblock}
+int GCF(int A, int B) {
+    if (A <= 0 || B <= 0) return 0;
+
+    while (B != 0) {
+        int remainder = A % B;
+        A = B;
+        B = remainder;
+    }
+    return A;
+}
+
+float E(int x) {
+    if (x <= 0) return NAN;
+
+    return (float)pow(1.0 + 1.0 / x, x);
+}
+\end{codeblock}
+\lstcaption{Алгоритм Евклида и первая формула числа e}
+
+\subsection{Вторая реализация}
+Перебираются числа от 1 до меньшего из аргументов, и сохраняется последний общий делитель. При вычислении числа $e$ очередное слагаемое получается делением предыдущего на номер шага. Суммирование заканчивается после $x$ шагов либо когда новое слагаемое перестаёт изменять сумму в используемой точности.
+
+\begin{codeblock}
+int GCF(int A, int B) {
+    if (A <= 0 || B <= 0) return 0;
+
+    int limit = A < B ? A : B;
+    int result = 1;
+    for (int i = 1; ; ++i) {
+        if (A % i == 0 && B % i == 0) result = i;
+        if (i == limit) break;
+    }
+    return result;
+}
+
+float E(int x) {
+    if (x < 0) return NAN;
+
+    double result = 1.0;
+    double term = 1.0;
+    for (int i = 1; i <= x; ++i) {
+        term /= i;
+        double next = result + term;
+        if (next == result) break;
+        result = next;
+    }
+    return (float)result;
+}
+\end{codeblock}
+\lstcaption{Перебор делителей и сумма ряда}
+
+\subsection{Программа с линковкой при сборке}
+В \texttt{main1.c} адреса функций записываются в структуру непосредственно по их именам. Их разрешение обеспечивается линковкой с первой библиотекой. Затем управление передаётся общему циклу обработки команд.
+
+\begin{codeblock}
+#include "contracts.h"
+#include "program.h"
+
+int main(void) {
+    library_t library = {GCF, E, 0, 1};
+    return run_program(&library, 0);
+}
+\end{codeblock}
+\lstcaption{Точка входа программы №1}
+
+\subsection{Загрузка библиотеки во время исполнения}
+Функция \texttt{load\_library} выбирает относительный путь и открывает библиотеку через \texttt{dlopen}. Флаг \texttt{RTLD\_NOW} требует сразу разрешить внешние символы, а \texttt{RTLD\_LOCAL} ограничивает доступность символов библиотеки. Через \texttt{dlsym} находятся функции \texttt{GCF} и \texttt{E}; их адреса приводятся к нужным типам указателей. Ошибки проверяются через \texttt{dlerror}.
+
+\begin{codeblock}
+static status_t load_library(library_t *library, int implementation) {
+    const char *path = implementation == 1
+        ? "./libcontract1.so" : "./libcontract2.so";
+    library_t next = {0};
+    next.handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    ...
+    dlerror();
+    next.gcf = (int (*)(int, int))dlsym(next.handle, "GCF");
+    const char *error = dlerror();
+    ...
+    next.e = (float (*)(int))dlsym(next.handle, "E");
+    error = dlerror();
+    ...
+    if (close_library(library) != STATUS_OK) {
+        close_library(&next);
+        return STATUS_LIBRARY_ERROR;
+    }
+    next.implementation = implementation;
+    *library = next;
+    return STATUS_OK;
+}
+\end{codeblock}
+\lstcaption{Получение адресов функций библиотеки}
+
+\subsection{Освобождение и переключение библиотеки}
+Новая библиотека сначала загружается во временную структуру. После успешного получения адресов функций закрывается старая библиотека и обновляется текущее состояние. Функция \texttt{dlclose} освобождает ссылку на библиотеку. При переключении номер реализации меняется с 1 на 2 или обратно.
+
+\begin{codeblock}
+static status_t close_library(library_t *library) {
+    if (library->handle && dlclose(library->handle) != 0) {
+        fprintf(stderr, "dlclose failed: %s\n", dlerror());
+        return STATUS_LIBRARY_ERROR;
+    }
+    library->handle = NULL;
+    return STATUS_OK;
+}
+
+static status_t switch_library(library_t *library) {
+    return load_library(library, library->implementation == 1 ? 2 : 1);
+}
+
+int main(void) {
+    library_t library = {0};
+    status_t status = load_library(&library, 1);
+    if (status == STATUS_OK) status = run_program(&library, switch_library);
+    if (close_library(&library) != STATUS_OK) status = STATUS_LIBRARY_ERROR;
+    return status;
+}
+\end{codeblock}
+\lstcaption{Освобождение ресурсов и точка входа программы №2}
+
+\subsection{Выполнение пользовательской команды}
+Функция \texttt{execute\_command} разбирает номер команды и её аргументы, проверяет отсутствие лишних данных и вызывает нужную функцию через указатель из структуры. Для команды 0 вызывается переданная функция переключения.
+
+\begin{codeblock}
+static status_t execute_command(char *str, library_t *library,
+    status_t (*switch_library)(library_t *)) {
+    int command, A = 0, B = 0;
+    ...
+    if (command == 0) {
+        if (!switch_library) return STATUS_BAD_ARGS;
+        status_t status = switch_library(library);
+        if (status != STATUS_OK) return status;
+        printf("Implementation: %d\n", library->implementation);
+    } else if (command == 1) {
+        printf("%d\n", library->gcf(A, B));
+    } else {
+        printf("%.9g\n", library->e(A));
+    }
+    return STATUS_OK;
+}
+\end{codeblock}
+\lstcaption{Выбор операции и вызов функций}
+
+\subsection{Цикл чтения команд}
+Функция \texttt{getline} читает строку и при необходимости увеличивает буфер. Ошибочная команда сопровождается сообщением и не завершает работу. При ошибке загрузки библиотеки или вывода цикл прерывается. В конце проверяется причина завершения чтения и освобождается память строки.
+
+\begin{codeblock}
+status_t run_program(library_t *library,
+    status_t (*switch_library)(library_t *)) {
+    ...
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length;
+    status_t status = STATUS_OK;
+
+    while ((length = getline(&line, &capacity, stdin)) != -1) {
+        ...
+        status = execute_command(line, library, switch_library);
+        if (status == STATUS_BAD_ARGS) {
+            fprintf(stderr, "Invalid command or arguments (expected positive integers).\n");
+            status = STATUS_OK;
+        }
+        if (status != STATUS_OK) break;
+        if (fflush(stdout) == EOF) {
+            perror("Writing output failed");
+            status = STATUS_IO_ERROR;
+            break;
+        }
+    }
+    ...
+    free(line);
+    return status;
+}
+\end{codeblock}
+\lstcaption{Обработка ввода}
+
+\subsection{Сборка программ}
+В \texttt{Makefile} библиотеки собираются с параметрами \texttt{-fPIC -shared}, математические функции подключаются через \texttt{-lm}. Первая программа связывается с \texttt{libcontract1.so} параметром \texttt{-lcontract1}; путь \texttt{\$ORIGIN} позволяет загрузчику искать библиотеку рядом с исполняемым файлом. Вторая программа собирается с \texttt{-ldl} и не связывается с реализациями контрактов. Её следует запускать из каталога \texttt{lab5}, так как пути библиотек отсчитываются от текущего каталога.
+
+\section{Результаты работы}
+\subsection{Консольный вывод или логи}
+Сборка выполняется командой \texttt{make}. Для обеих программ проверяется вычисление НОД и числа $e$, для второй --- также переключение реализации.
+
+\begin{codeblock}
+$ printf '1 18 24\n2 10\n' | ./program1 2>/dev/null
+6
+2.59374237
+$ printf '1 18 24\n2 10\n0\n1 18 24\n2 10\n0\n2 10\n' | ./program2 2>/dev/null
+6
+2.59374237
+Implementation: 2
+6
+2.71828175
+Implementation: 1
+2.59374237
+\end{codeblock}
+Для одинаковых аргументов обе реализации НОД дают результат 6. При вычислении числа $e$ результаты отличаются из-за разных формул приближения. Переключение выполняется без перезапуска программы.
+
+\subsection{Скриншоты результатов}
+\begin{center}
+    \includegraphics[width=0.8\linewidth]{result.png}
+\end{center}
+\figcaption{Подтверждение работоспособности программы}
+
+\section{Выводы}
+В ходе работы созданы две динамические библиотеки с общими контрактами и программы, использующие их двумя способами. Получены навыки сборки библиотек, работы с указателями на функции и применения \texttt{dlopen}, \texttt{dlsym}, \texttt{dlclose}. Связывание при сборке упрощает вызов функций, но задаёт зависимость от библиотеки заранее. Явная загрузка требует самостоятельно проверять ошибки и освобождать ресурсы, зато позволяет выбирать и менять реализацию во время работы.
+
+\end{document}
