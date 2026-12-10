@@ -1,0 +1,5 @@
+/controller
+/node
+/report/*.aux
+/report/*.log
+/report/*.out
