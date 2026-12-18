@@ -6,7 +6,6 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,8 +13,6 @@
 #include <unistd.h>
 #include <zmq.h>
 #include "common.h"
-
-extern char **environ;
 
 typedef struct { int id, parent, present; pid_t pid; } node_t;
 typedef enum { CHECK, SUM, CREATE, REMOVE } action_t;
@@ -99,22 +96,18 @@ static void create_node(int id, int parent) {
     snprintf(slot_text, sizeof(slot_text), "%d", slot);
     snprintf(ready_text, sizeof(ready_text), "%d", ready_pipe[1]);
     char *arguments[] = {executable, transport.directory, slot_text, ready_text, NULL};
-    posix_spawn_file_actions_t actions;
-    int error = posix_spawn_file_actions_init(&actions);
-    if (error) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        int error = errno;
         close(ready_pipe[0]); close(ready_pipe[1]);
         printf("Error: %s\n", strerror(error)); return;
     }
-    error = posix_spawn_file_actions_addclose(&actions, ready_pipe[0]);
-    pid_t pid;
-    if (!error) error = posix_spawn(&pid, executable, &actions, NULL, arguments, environ);
-    posix_spawn_file_actions_destroy(&actions);
-    close(ready_pipe[1]);
-    if (error) {
+    if (pid == 0) {
         close(ready_pipe[0]);
-        printf("Error: %s\n", strerror(error));
-        return;
+        execv(executable, arguments);
+        _exit(127);
     }
+    close(ready_pipe[1]);
     used = slot;
     struct pollfd ready = {ready_pipe[0], POLLIN, 0};
     char value = 0;
