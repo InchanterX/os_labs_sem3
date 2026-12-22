@@ -64,8 +64,19 @@ static int execute(sqlite3 *db, request_t *item) {
                 rc = SQLITE_ERROR;
                 break;
             }
-            int length = snprintf(item->text, sizeof(item->text), "[%s] %s -> %s: %s",
-                                  sent, sender, recipient, body);
+            int sent_len = sqlite3_column_bytes(stmt, 0);
+            int sender_len = sqlite3_column_bytes(stmt, 1);
+            int recipient_len = sqlite3_column_bytes(stmt, 2);
+            int body_len = sqlite3_column_bytes(stmt, 3);
+            if (sent_len != 19 || sender_len <= 0 || sender_len >= LOGIN_SIZE ||
+                recipient_len <= 0 || recipient_len >= LOGIN_SIZE ||
+                body_len <= 0 || body_len >= TEXT_SIZE) {
+                rc = SQLITE_MISMATCH;
+                break;
+            }
+            int length = snprintf(item->text, sizeof(item->text),
+                                  "[%.*s] %.*s -> %.*s: %.*s", sent_len, sent,
+                                  sender_len, sender, recipient_len, recipient, body_len, body);
             if (length < 0 || length >= (int)sizeof(item->text)) {
                 rc = SQLITE_TOOBIG;
                 break;

@@ -34,14 +34,15 @@ static user_t *by_name(const char *name) {
 }
 
 static const char *login(const route_t *route, const char *name) {
-    if (!valid_login(name)) return "Error: use 1-31 letters A-Z, a-z, digits, _ or -";
-    if (by_name(name)) return "Error: login already in use";
+    char checked[LOGIN_SIZE];
+    if (!parse_login(checked, name)) return "Error: use 1-31 letters A-Z, a-z, digits, _ or -";
+    if (by_name(checked)) return "Error: login already in use";
     for (int i = 0; i < MAX_USERS; ++i) {
         if (users[i].id) continue;
         users[i].id = ++sequence;
         users[i].route = *route;
         users[i].last_seen = now_ms();
-        memcpy(users[i].name, name, strlen(name) + 1);
+        memcpy(users[i].name, checked, sizeof(checked));
         return "OK login";
     }
     return "Error: server full";
@@ -66,9 +67,7 @@ static int parse(char *line, request_t *item) {
         else return 0;
     }
     if (item->op == SEARCH && !strcmp(peer, "*")) return 1;
-    if (!valid_login(peer)) return 0;
-    memcpy(item->peer, peer, strlen(peer) + 1);
-    return 1;
+    return parse_login(item->peer, peer);
 }
 
 static void handle_client(void *socket, int storage) {
@@ -96,7 +95,7 @@ static void handle_client(void *socket, int storage) {
         if (send_message(socket, &route, "pong")) user->id = 0;
     } else {
         request_t item = {.session = user->id};
-        memcpy(item.user, user->name, strlen(user->name) + 1);
+        memcpy(item.user, user->name, sizeof(item.user));
         const char *error = NULL;
         if (!parse(line, &item))
             error = "Error: invalid command, login or message length";
@@ -110,8 +109,9 @@ static void handle_result(void *socket, request_t *item) {
     const char *answer = item->text;
     if (item->op == SAVE) {
         user_t *peer = by_name(item->peer);
-        char message[FRAME_SIZE + LOGIN_SIZE + 4];
-        snprintf(message, sizeof(message), "[%s] %s", item->user, item->text);
+        char message[FRAME_SIZE];
+        snprintf(message, sizeof(message), "[%.*s] %.*s",
+                 LOGIN_SIZE - 1, item->user, TEXT_SIZE - 1, item->text);
         answer = peer && !send_message(socket, &peer->route, message)
             ? "OK saved and queued" : "OK saved to history";
     }
@@ -142,7 +142,7 @@ static int serve(void *socket, int storage) {
             }
             if (!memchr(item.user, 0, sizeof(item.user)) ||
                 !memchr(item.peer, 0, sizeof(item.peer)) ||
-                !memchr(item.text, 0, sizeof(item.text))) {
+                !memchr(item.text, 0, item.op == SAVE ? TEXT_SIZE : sizeof(item.text))) {
                 fprintf(stderr, "Malformed storage reply\n");
                 return 1;
             }

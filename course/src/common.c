@@ -26,10 +26,14 @@ int install_handlers(void (*handler)(int)) {
     return 0;
 }
 
-int valid_login(const char *name) {
-    size_t length = strlen(name);
-    return length > 0 && length < LOGIN_SIZE &&
-        strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == length;
+int parse_login(char login[LOGIN_SIZE], const char *name) {
+    size_t length = strnlen(name, LOGIN_SIZE);
+    if (length == 0 || length == LOGIN_SIZE) return 0;
+    const char *allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+    if (strspn(name, allowed) != length) return 0;
+    memset(login, 0, LOGIN_SIZE);
+    memcpy(login, name, length);
+    return 1;
 }
 
 void close_transport(transport_t *transport) {

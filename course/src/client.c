@@ -15,7 +15,7 @@ static void stop(int sig) {
 
 static int connect_user(void *socket, const char *name) {
     char text[FRAME_SIZE];
-    snprintf(text, sizeof(text), "login %s", name);
+    snprintf(text, sizeof(text), "login %.*s", LOGIN_SIZE - 1, name);
     if (send_message(socket, NULL, text)) {
         perror("login");
         return 0;
@@ -92,7 +92,8 @@ static int chat(void *socket) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2 || argc > 3 || !valid_login(argv[1])) {
+    char login[LOGIN_SIZE];
+    if (argc < 2 || argc > 3 || !parse_login(login, argv[1])) {
         fprintf(stderr, "Usage: %s LOGIN [endpoint] (1-31 letters A-Z, a-z, digits, _ or -)\n",
                 argv[0]);
         return 1;
@@ -105,7 +106,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     int result = 1;
-    if (connect_user(transport.socket, argv[1])) {
+    if (connect_user(transport.socket, login)) {
         result = chat(transport.socket);
         if (send_message(transport.socket, NULL, "quit")) perror("quit");
     }
