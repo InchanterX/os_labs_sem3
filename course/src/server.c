@@ -1,15 +1,20 @@
 #include "common.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <zmq.h>
 
 #define MAX_USERS 256
+
+extern char **environ;
 
 typedef struct {
     uint64_t id;
@@ -153,13 +158,55 @@ static int serve(void *socket, int storage) {
     return 0;
 }
 
+static void start_storage(char *database, int channel) {
+    char fd[32], path[PATH_MAX];
+    int length = snprintf(fd, sizeof(fd), "%d", channel);
+    if (length < 0 || length >= (int)sizeof(fd)) _exit(127);
+
+    ssize_t size = readlink("/proc/self/exe", path, sizeof(path));
+    if (size < 0) {
+        perror("readlink");
+        _exit(127);
+    }
+    if (size == 0 || size >= (ssize_t)sizeof(path) || path[0] != '/') {
+        fprintf(stderr, "Invalid server path\n");
+        _exit(127);
+    }
+    path[size] = 0;
+    char *slash = strrchr(path, '/');
+    if (!slash || (size_t)(slash - path) > sizeof(path) - sizeof("/storage")) {
+        fprintf(stderr, "Invalid storage path\n");
+        _exit(127);
+    }
+    memcpy(slash, "/storage", sizeof("/storage"));
+
+    // Execute the same file we checked, even if its directory entry changes.
+    int program = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (program < 0) {
+        perror("open storage");
+        _exit(127);
+    }
+    struct stat info;
+    if (fstat(program, &info) < 0) {
+        perror("stat storage");
+    } else if (!S_ISREG(info.st_mode)) {
+        fprintf(stderr, "Storage must be a regular file\n");
+    } else {
+        char *arguments[] = {"storage", database, fd, NULL};
+        fexecve(program, arguments, environ);
+        perror("fexecve storage");
+    }
+    close(program);
+    _exit(127);
+}
+
 int main(int argc, char **argv) {
     if (argc > 3) {
         fprintf(stderr, "Usage: %s [endpoint] [database]\n", argv[0]);
         return 1;
     }
     const char *address = argc > 1 ? argv[1] : "tcp://*:5555";
-    const char *database = argc > 2 ? argv[2] : "history.db";
+    char *database = argc > 2 ? argv[2] : "history.db";
     if (install_handlers(stop)) return 1;
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
@@ -180,20 +227,7 @@ int main(int argc, char **argv) {
             perror("ignore SIGINT");
             _exit(127);
         }
-        char fd[32], path[4096];
-        int length = snprintf(fd, sizeof(fd), "%d", pair[1]);
-        if (length < 0 || length >= (int)sizeof(fd)) _exit(127);
-        // Locate storage next to the server even when launched via PATH.
-        ssize_t size = readlink("/proc/self/exe", path, sizeof(path));
-        if (size <= 0 || size >= (ssize_t)sizeof(path)) _exit(127);
-        path[size] = 0;
-        char *slash = strrchr(path, '/');
-        if (!slash || (size_t)(slash - path) > sizeof(path) - sizeof("/storage"))
-            _exit(127);
-        memcpy(slash, "/storage", sizeof("/storage"));
-        execl(path, "storage", database, fd, (char *)NULL);
-        perror("exec storage");
-        _exit(127);
+        start_storage(database, pair[1]);
     }
     close(pair[1]);
     char ready;
