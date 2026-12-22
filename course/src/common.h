@@ -28,6 +28,7 @@ typedef struct {
 } request_t;
 
 int64_t now_ms(void);
+int install_handlers(void (*handler)(int));
 int valid_login(const char *name);
 int open_transport(transport_t *transport, const char *address, int server);
 void close_transport(transport_t *transport);

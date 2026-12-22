@@ -41,7 +41,7 @@ static const char *login(const route_t *route, const char *name) {
         users[i].id = ++sequence;
         users[i].route = *route;
         users[i].last_seen = now_ms();
-        strcpy(users[i].name, name);
+        memcpy(users[i].name, name, strlen(name) + 1);
         return "OK login";
     }
     return "Error: server full";
@@ -57,15 +57,17 @@ static int parse(char *line, request_t *item) {
         if (text) return 0;
         item->op = HISTORY;
     } else {
-        if (!text || !*text || strlen(text) >= TEXT_SIZE) return 0;
-        strcpy(item->text, text);
+        if (!text || !*text) return 0;
+        size_t length = strnlen(text, TEXT_SIZE);
+        if (length == TEXT_SIZE) return 0;
+        memcpy(item->text, text, length + 1);
         if (!strcmp(line, "send")) item->op = SAVE;
         else if (!strcmp(line, "search")) item->op = SEARCH;
         else return 0;
     }
     if (item->op == SEARCH && !strcmp(peer, "*")) return 1;
     if (!valid_login(peer)) return 0;
-    strcpy(item->peer, peer);
+    memcpy(item->peer, peer, strlen(peer) + 1);
     return 1;
 }
 
@@ -84,21 +86,23 @@ static void handle_client(void *socket, int storage) {
     if (!user) {
         const char *answer = !strncmp(line, "login ", 6)
             ? login(&route, line + 6) : "Error: login required";
-        send_message(socket, &route, answer);
+        if (send_message(socket, &route, answer)) perror("login reply");
         return;
     }
     user->last_seen = now_ms();
     if (!strcmp(line, "quit")) {
         user->id = 0;
     } else if (!strcmp(line, "ping")) {
-        send_message(socket, &route, "pong");
+        if (send_message(socket, &route, "pong")) user->id = 0;
     } else {
         request_t item = {.session = user->id};
-        strcpy(item.user, user->name);
+        memcpy(item.user, user->name, strlen(user->name) + 1);
+        const char *error = NULL;
         if (!parse(line, &item))
-            send_message(socket, &route, "Error: invalid command, login or message length");
+            error = "Error: invalid command, login or message length";
         else if (send(storage, &item, sizeof(item), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
-            send_message(socket, &route, "Error: storage busy, try again");
+            error = "Error: storage busy, try again";
+        if (error && send_message(socket, &route, error)) perror("error reply");
     }
 }
 
@@ -136,6 +140,12 @@ static int serve(void *socket, int storage) {
                 fprintf(stderr, "Storage disconnected\n");
                 return 1;
             }
+            if (!memchr(item.user, 0, sizeof(item.user)) ||
+                !memchr(item.peer, 0, sizeof(item.peer)) ||
+                !memchr(item.text, 0, sizeof(item.text))) {
+                fprintf(stderr, "Malformed storage reply\n");
+                return 1;
+            }
             handle_result(socket, &item);
         }
         if (inputs[0].revents & ZMQ_POLLIN) handle_client(socket, storage);
@@ -150,10 +160,7 @@ int main(int argc, char **argv) {
     }
     const char *address = argc > 1 ? argv[1] : "tcp://*:5555";
     const char *database = argc > 2 ? argv[2] : "history.db";
-    struct sigaction action = {.sa_handler = stop};
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGINT, &action, NULL);
-    sigaction(SIGTERM, &action, NULL);
+    if (install_handlers(stop)) return 1;
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
         perror("socketpair");
@@ -168,13 +175,22 @@ int main(int argc, char **argv) {
     }
     if (!pid) {
         close(pair[0]);
-        signal(SIGINT, SIG_IGN);
+        struct sigaction ignore = {.sa_handler = SIG_IGN};
+        if (sigemptyset(&ignore.sa_mask) || sigaction(SIGINT, &ignore, NULL)) {
+            perror("ignore SIGINT");
+            _exit(127);
+        }
         char fd[32], path[4096];
-        snprintf(fd, sizeof(fd), "%d", pair[1]);
-        const char *slash = strrchr(argv[0], '/');
-        int length = slash ? (int)(slash - argv[0]) : 1;
-        if (snprintf(path, sizeof(path), "%.*s/storage", length, slash ? argv[0] : ".")
-            >= (int)sizeof(path)) _exit(127);
+        int length = snprintf(fd, sizeof(fd), "%d", pair[1]);
+        if (length < 0 || length >= (int)sizeof(fd)) _exit(127);
+        // Locate storage next to the server even when launched via PATH.
+        ssize_t size = readlink("/proc/self/exe", path, sizeof(path));
+        if (size <= 0 || size >= (ssize_t)sizeof(path)) _exit(127);
+        path[size] = 0;
+        char *slash = strrchr(path, '/');
+        if (!slash || (size_t)(slash - path) > sizeof(path) - sizeof("/storage"))
+            _exit(127);
+        memcpy(slash, "/storage", sizeof("/storage"));
         execl(path, "storage", database, fd, (char *)NULL);
         perror("exec storage");
         _exit(127);
@@ -192,10 +208,20 @@ int main(int argc, char **argv) {
         result = serve(transport.socket, pair[0]);
         close_transport(&transport);
     }
-    shutdown(pair[0], SHUT_WR);
-    request_t pending;
-    while (recv(pair[0], &pending, sizeof(pending), 0) > 0) {}
+    if (shutdown(pair[0], SHUT_WR) == 0) {
+        request_t pending;
+        while (recv(pair[0], &pending, sizeof(pending), 0) > 0) {}
+    } else {
+        perror("shutdown");
+        result = 1;
+    }
     close(pair[0]);
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        perror("waitpid");
+        return 1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 1;
     return result;
 }

@@ -98,10 +98,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *address = argc == 3 ? argv[2] : "tcp://127.0.0.1:5555";
-    struct sigaction action = {.sa_handler = stop};
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGINT, &action, NULL);
-    sigaction(SIGTERM, &action, NULL);
+    if (install_handlers(stop)) return 1;
     transport_t transport = {0};
     if (open_transport(&transport, address, 0)) {
         perror("ZeroMQ");
@@ -110,7 +107,7 @@ int main(int argc, char **argv) {
     int result = 1;
     if (connect_user(transport.socket, argv[1])) {
         result = chat(transport.socket);
-        send_message(transport.socket, NULL, "quit");
+        if (send_message(transport.socket, NULL, "quit")) perror("quit");
     }
     close_transport(&transport);
     return result;

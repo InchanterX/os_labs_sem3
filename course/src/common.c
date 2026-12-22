@@ -1,12 +1,29 @@
 #include "common.h"
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <zmq.h>
 
 int64_t now_ms(void) {
     struct timespec value;
-    clock_gettime(CLOCK_MONOTONIC, &value);
+    if (clock_gettime(CLOCK_MONOTONIC, &value) < 0) {
+        perror("clock_gettime");
+        exit(EXIT_FAILURE);
+    }
     return (int64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000;
+}
+
+int install_handlers(void (*handler)(int)) {
+    struct sigaction action = {.sa_handler = handler};
+    if (sigemptyset(&action.sa_mask) < 0 ||
+        sigaction(SIGINT, &action, NULL) < 0 ||
+        sigaction(SIGTERM, &action, NULL) < 0) {
+        perror("signal setup");
+        return -1;
+    }
+    return 0;
 }
 
 int valid_login(const char *name) {
