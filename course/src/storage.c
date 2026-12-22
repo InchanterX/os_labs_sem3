@@ -1,3 +1,4 @@
+#define _XOPEN_SOURCE 700
 #include "common.h"
 #include <errno.h>
 #include <sqlite3.h>
@@ -6,9 +7,40 @@
 #include <limits.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int channel;
+
+static int database_path(const char *input, char path[PATH_MAX]) {
+    size_t length = strnlen(input, PATH_MAX);
+    if (!length || length == PATH_MAX || !strcmp(input, ":memory:") ||
+        !strncmp(input, "file:", 5)) return 0;
+    for (size_t i = 0; i < length; ++i)
+        if ((unsigned char)input[i] < 32 || input[i] == 127) return 0;
+
+    // The database may be new, so resolve only its existing parent directory.
+    const char *slash = strrchr(input, '/');
+    const char *name = slash ? slash + 1 : input;
+    if (!*name || !strcmp(name, ".") || !strcmp(name, "..") ||
+        strlen(name) > NAME_MAX) return 0;
+
+    char parent[PATH_MAX] = ".";
+    if (slash) {
+        size_t prefix = (size_t)(name - input);
+        memcpy(parent, input, prefix);
+        parent[prefix] = 0;
+    }
+    char directory[PATH_MAX];
+    if (!realpath(parent, directory)) return 0;
+    const char *separator = !strcmp(directory, "/") ? "" : "/";
+    int written = snprintf(path, PATH_MAX, "%s%s%s", directory, separator, name);
+    if (written < 0 || written >= PATH_MAX) return 0;
+
+    struct stat info;
+    if (lstat(path, &info) == 0) return S_ISREG(info.st_mode);
+    return errno == ENOENT;
+}
 
 static int create_schema(sqlite3 *db) {
     const char *statements[] = {
@@ -108,8 +140,14 @@ int main(int argc, char **argv) {
     channel = (int)fd;
     sqlite3 *db = NULL;
     int result = 1;
-    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-    if (sqlite3_open_v2(argv[1], &db, flags, NULL) != SQLITE_OK || !create_schema(db)) {
+    char path[PATH_MAX];
+    if (!database_path(argv[1], path)) {
+        fprintf(stderr, "Invalid database path: expected a regular file in an existing directory\n");
+        close(channel);
+        return 1;
+    }
+    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW;
+    if (sqlite3_open_v2(path, &db, flags, NULL) != SQLITE_OK || !create_schema(db)) {
         fprintf(stderr, "SQLite: %s\n", db ? sqlite3_errmsg(db) : "out of memory");
     } else if (send(channel, "R", 1, MSG_NOSIGNAL) == 1) {
         request_t item;
