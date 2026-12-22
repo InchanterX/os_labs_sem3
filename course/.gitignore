@@ -1,0 +1,7 @@
+/client
+/server
+/storage
+/*.db*
+/report/*.aux
+/report/*.log
+/report/*.out
